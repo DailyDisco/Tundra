@@ -6136,15 +6136,17 @@ class Service:
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
 
-    def _guard_bos_id(self) -> int:
-        """The BOS token id for BosLoopGuard (0 by default; tokenizer's own BOS when defined)."""
+    def _guard_bos_id(self) -> int | None:
+        """The BOS token id for BosLoopGuard, or None when the tokenizer defines no BOS."""
         sid = getattr(self.tok, "special_ids", None) or {}
-        if isinstance(sid.get("bos"), int) and not isinstance(sid.get("bos"), bool):
-            return sid["bos"]
+        for key in ("bos", "tokenizer.ggml.bos_token_id"):
+            val = sid.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
         bos_id = getattr(self.tok, "bos_id", None)
         if isinstance(bos_id, int) and not isinstance(bos_id, bool):
             return bos_id
-        return BOS_LOOP_ID
+        return None
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -8349,8 +8351,9 @@ class Service:
                 think_end_special_id = None
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
+        bos_id = self._guard_bos_id()
         bos_reps = getattr(self, "bos_loop_stop_tokens", BOS_LOOP_STOP_TOKENS)
-        bos_guard = BosLoopGuard(self._guard_bos_id(), bos_reps) if bos_reps else None
+        bos_guard = BosLoopGuard(bos_id, bos_reps) if (bos_id is not None and bos_reps) else None
         bos_looped = False
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
@@ -8808,7 +8811,7 @@ class Service:
                                 # Pass ended without a confirmed finish (cancel / GeneratorExit / async BSTOP drain):
                                 # track mint_tok so the outer finally revokes it if the engine minted it before BSTOP.
                                 pending_hold = (bound_eng, bound_gen, mint_tok)
-                        if bos_guard is not None and not bos_looped and not cancel.is_set():
+                        if bos_guard is not None and not bos_looped and not nonfinite and not cancel.is_set():
                             for bt in bos_guard.flush():
                                 n += 1
                                 raw_ids.append(bt)
@@ -8831,6 +8834,8 @@ class Service:
                                         answered = True
                                     yield "event", bev
                         if nonfinite and not cancel.is_set():
+                            if bos_guard is not None:
+                                bos_guard.reset()
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
                             if n == 0 and not nf_retried:
@@ -8922,6 +8927,7 @@ class Service:
                             continue
                         if (not raw and self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not self.inkling and not answered and not wrap and not opens
+                                and not repeated and not looped and not bos_looped
                                 and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()
