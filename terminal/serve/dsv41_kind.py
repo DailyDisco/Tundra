@@ -7,6 +7,7 @@ and `--parallel N` (1..8 conversations at once: READY ... multi=N, GEN rid=<id>)
 """
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -192,8 +193,6 @@ def restore_point_settings(env=None) -> tuple[bool, int, int]:
 
     Falls back to DS4_RESTORE_POINTS / DS4_RESTORE_TAIL. Cap is clamped to RESTORE_POINTS_MAX (16).
     """
-    import os
-
     env = os.environ if env is None else env
     cap = _read_whole_env(env, ("STRATA_DS4_RESTORE_POINTS", "DS4_RESTORE_POINTS"), RESTORE_POINTS_DEFAULT)
     tail = _read_whole_env(env, ("STRATA_DS4_RESTORE_TAIL", "DS4_RESTORE_TAIL"), RESTORE_TAIL_DEFAULT)
@@ -231,8 +230,12 @@ def restore_points(
     cap = min(max(0, int(cap)), RESTORE_POINTS_MAX)
     if cap <= 0:
         return {}
+    n = len(ids)
+    limit = n - 1
     first = last = None
     for i, t in enumerate(ids):
+        if i >= limit:
+            break
         if t == user_id:
             first = i if first is None else first
             last = i
@@ -240,20 +243,20 @@ def restore_points(
             last = i
     marks: list[int] = []
     out: dict = {}
-    if first is not None and first >= least:
+    if first is not None and least <= first < limit:
         out["shared"] = first
-    if last is not None and last >= least and last != first:
+    if last is not None and least <= last < limit and last != first:
         marks.append(last)
-    t_pos = len(ids) - tail
-    if tail > 0 and t_pos >= least and (last is None or t_pos > last):
+    t_pos = n - tail
+    if tail > 0 and least <= t_pos < limit and (last is None or t_pos > last):
         out["tail"] = t_pos
-    end = len(ids) - tail if tail > 0 else len(ids)
+    end = n - tail if tail > 0 else n
     used = len(marks) + (1 if "tail" in out else 0) + (1 if "shared" in out else 0)
     spread = max(0, cap - used)
     if spread > 0 and end - least >= 2 * least:
         for j in range(1, spread + 1):
             q = least + (end - least) * j // (spread + 1)
-            if least <= q < end and q not in marks and q != out.get("shared"):
+            if least <= q < min(end, limit) and q not in marks and q != out.get("shared"):
                 marks.append(q)
     if marks:
         out["marks"] = sorted(marks)
