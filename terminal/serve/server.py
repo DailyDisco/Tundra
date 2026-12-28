@@ -1797,7 +1797,7 @@ class StrataEngine:
         return keys
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False, dsv41: bool = False) -> str:
         # Only emit the opt-out. Never override a process-wide disable with a
         # request default, or send unfamiliar keys to split and Ling engines.
         skip_cache = not split and not ling32 and sampling.get("cache_prompt", True) in (False, 0)
@@ -1977,6 +1977,8 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        if dsv41:
+            keys += dsv41_kind.restore_keys(sampling.get("_dsv41_restore"))
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
@@ -3685,7 +3687,7 @@ class StrataEngine:
                 self._dsv41_next_rid = rid
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
-            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
+            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))} rid={rid}"
             if embeddings:
                 head = f"GENI {line} {embeddings}"
             else:
@@ -3903,7 +3905,8 @@ class StrataEngine:
                                    ling32=getattr(self, 'ling32_engine', False),
                                    nemochonk=getattr(self, 'nemochonk_engine', False),
                                    muse=getattr(self, 'muse_engine', False),
-                                   split=getattr(self, 'split_engine', False))
+                                   split=getattr(self, 'split_engine', False),
+                                   dsv41=getattr(self, 'dsv41_engine', False))
         head = f"GENI {int(max_new)}{skeys} {embeddings}" if embeddings else f"GEN {int(max_new)}{skeys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
@@ -6104,8 +6107,11 @@ class Service:
                 engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())))
         self.dsv41 = getattr(engine, "dsv41_engine", False) is True    # DeepSeek-V4.1-Flash-1214: <｜end▁of▁sentence｜> (id 1) ends a turn
+        self.ds_user_id = None
+        self.ds_system_id = None
         if self.dsv41:
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(tokenizer)
+            self.ds_user_id, self.ds_system_id = dsv41_kind.special_ids(tokenizer)
             if isinstance(engine, StrataEngine):
                 engine._model_eos_ids = self.stop_ids.copy()
         if self.hy4:
@@ -6158,6 +6164,7 @@ class Service:
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
         if family == "deepseek41":                            # DeepSeek-V4.1-Flash-1214: parallel DSML tool calls, thinking ON, EOS id 1
+            self.ds_user_id, self.ds_system_id = dsv41_kind.special_ids(self.tok)
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
@@ -8396,6 +8403,16 @@ class Service:
         inkling_images = getattr(self.embeddings, "inkling", None)         # Inkling-2-Mini: the picture files of this request
         if inkling_images:
             sampling = {**(sampling or {}), "strata_inkling_images": list(inkling_images)}
+        if sampling and "_dsv41_restore" in sampling:
+            sampling = {k: v for k, v in sampling.items() if k != "_dsv41_restore"}
+        if self.dsv41 and isinstance(ids, list):
+            r_on, r_tail, r_cap = dsv41_kind.restore_point_settings()
+            if r_on:
+                pts = dsv41_kind.restore_points(
+                    ids, self.ds_user_id, self.ds_system_id, r_tail, dsv41_kind.RESTORE_LEAST, r_cap
+                )
+                if pts:
+                    sampling = {**(sampling or {}), "_dsv41_restore": pts}
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
