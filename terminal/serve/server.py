@@ -126,6 +126,10 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     RATE_WINDOW_S,
     REASONING_CLOSE,
     REASONING_WRAP_UP,
+    BOS_LOOP_ID,
+    BOS_LOOP_STOP_NOTE,
+    BOS_LOOP_STOP_TOKENS,
+    BosLoopGuard,
     REPEAT_STOP_TOKENS,
     SESSION_WAIT_MAX_S,
     STALL_CPU_EPS_S,
@@ -6078,6 +6082,7 @@ class Service:
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
+        self.bos_loop_stop_tokens = BOS_LOOP_STOP_TOKENS # 8 consecutive BOS tokens abort cleanly (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
@@ -6130,6 +6135,16 @@ class Service:
             slots = conversation_slots(engine)
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
+
+    def _guard_bos_id(self) -> int:
+        """The BOS token id for BosLoopGuard (0 by default; tokenizer's own BOS when defined)."""
+        sid = getattr(self.tok, "special_ids", None) or {}
+        if isinstance(sid.get("bos"), int) and not isinstance(sid.get("bos"), bool):
+            return sid["bos"]
+        bos_id = getattr(self.tok, "bos_id", None)
+        if isinstance(bos_id, int) and not isinstance(bos_id, bool):
+            return bos_id
+        return BOS_LOOP_ID
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -8334,6 +8349,9 @@ class Service:
                 think_end_special_id = None
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
+        bos_reps = getattr(self, "bos_loop_stop_tokens", BOS_LOOP_STOP_TOKENS)
+        bos_guard = BosLoopGuard(self._guard_bos_id(), bos_reps) if bos_reps else None
+        bos_looped = False
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
@@ -8603,7 +8621,6 @@ class Service:
                                     last_out = time.perf_counter()
                                     yield "ping", None
                                     continue
-                                n += 1
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
                                     with self.status_lock:
@@ -8615,97 +8632,144 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
+                                    if bos_guard is not None:
+                                        for bt in bos_guard.flush():
+                                            n += 1
+                                            raw_ids.append(bt)
+                                            seg.append(bt)
+                                            thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
+                                            bpiece = detok.push(bt)
+                                            tail = (tail + bpiece)[-2:]
+                                            ltail = (ltail + bpiece)[-16:]
+                                            if inkling_special_ids is not None:
+                                                bevs = cut(parser.feed_token(bpiece, is_special=(bt in inkling_special_ids)))
+                                            elif think_end_special_id is not None:
+                                                bevs = cut(parser.feed_token(bpiece, is_special=(bt == think_end_special_id)))
+                                            else:
+                                                bevs = cut(parser.feed(bpiece))
+                                            self._note(n, bevs, st, rate)
+                                            for bev in bevs:
+                                                if self.reasoning_loop_recovery and bev.kind == "reasoning":
+                                                    reasoning_text += bev.text or ""
+                                                if bev.kind in ("content", "tool_start", "tool_call"):
+                                                    answered = True
+                                                yield "event", bev
+                                    n += 1
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
                                     break
-                                raw_ids.append(t)
-                                seg.append(t)
-                                thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                run_len = run_len + 1 if t == run_tok else 1
-                                run_tok = t
-                                if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
-                                    repeated = True     # #606: a degenerate output, not an answer: end it here
-                                    break
-                                piece = detok.push(t)
-                                tail = (tail + piece)[-2:]
-                                ltail = (ltail + piece)[-16:]
-                                if inkling_special_ids is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
-                                elif think_end_special_id is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t == think_end_special_id)))
-                                else:
-                                    evs = cut(parser.feed(piece))
-                                self._note(n, evs, st, rate)
-                                last_print = self._progress(last_print, st=st)
-                                for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
-                                        reasoning_text += ev.text or ""
-                                    if ev.kind in ("content", "tool_start", "tool_call"):
-                                        answered = True
-                                    yield "event", ev
-                                if evs:
-                                    last_out = time.perf_counter()
-                                elif time.perf_counter() - last_out >= KEEPALIVE_S:
-                                    last_out = time.perf_counter()
-                                    yield "ping", None
-                                if stops is not None and stops.hit is not None:
-                                    finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
-                                    break
-                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
-                                    thought += 1
-                                    # at a clean point: no tag held back, no character split across tokens
-                                    if parser.clean and not detok.pending():
-                                        if landing is None:
-                                            if thought >= budget:
-                                                wrap = True
-                                                break
-                                        else:
-                                            # soft landing: at the end of a sentence, or once the grace is spent
-                                            ended = landing_sentence_end(ltail)
-                                            if thought >= budget and (ended or thought >= budget + landing[1]):
-                                                wrap = True
-                                                break
-                                            if not noted and thought >= landing[0] and ended:
-                                                note = True
-                                                break
-                                if (not raw and self.reasoning_loop_recovery and not recovery_count
-                                        and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
-                                        and n >= next_loop_check and parser.clean and not parser.pending
-                                        and not detok.pending()):
-                                    next_loop_check = n + LOOP_CHECK_EVERY
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
-                                        if self.reasoning_loop_recovery == "stop":
-                                            looped = True        # #728: end the reply here, as for a repeated token
-                                            break
-                                        if not emb:              # "recover": not for a request with pictures
-                                            recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
-                                            if recover_prompt is not None:
-                                                break
-                                        if parser.clean:
-                                            # #8669, #2906: no xhigh sentence to swap (a low, medium or high request,
-                                            # or one with pictures): close the thinking the way the budget does and let
-                                            # the model answer, instead of thinking on in the loop to
-                                            # reasoning_budget_tokens or the end of the context.
-                                            recovery_count += 1
-                                            loop_wrap = True
-                                            wrap = True
-                                            break
-                                if force:
-                                    # Muse's parser may rescue a bogus partial call from its reasoning channel; only a
-                                    # complete tool_call means the model really wrote its own call and the force is done.
-                                    if any((ev.kind == "tool_call" and getattr(getattr(ev, "call", None), "name", None) in declared)
-                                           or (ev.kind == "tool_start" and not self.muse) for ev in evs):
-                                        force = None
-                                    elif ((getattr(parser, "force_open", parser.clean) if self.muse else parser.clean)
-                                          and (parser.state == "content" or self.muse)
-                                          and not detok.pending()
-                                          and (self.muse or not getattr(parser, "reasoning_now", False))):  # NemoChonk: its thinking is a dialect channel, not parser state: the forced call waits for its [/THINK]
-                                        opens = True
+                                if bos_guard is not None:
+                                    bos_tripped, emit_ids = bos_guard.push(t)
+                                    if bos_tripped:
+                                        bos_looped = True
+                                        finish = "stop"
                                         break
+                                    if not emit_ids:
+                                        continue
+                                else:
+                                    emit_ids = [t]
+                                break_gen = False
+                                for et in emit_ids:
+                                    n += 1
+                                    raw_ids.append(et)
+                                    seg.append(et)
+                                    thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
+                                    run_len = run_len + 1 if et == run_tok else 1
+                                    run_tok = et
+                                    if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                        repeated = True     # #606: a degenerate output, not an answer: end it here
+                                        break_gen = True
+                                        break
+                                    piece = detok.push(et)
+                                    tail = (tail + piece)[-2:]
+                                    ltail = (ltail + piece)[-16:]
+                                    if inkling_special_ids is not None:
+                                        evs = cut(parser.feed_token(piece, is_special=(et in inkling_special_ids)))
+                                    elif think_end_special_id is not None:
+                                        evs = cut(parser.feed_token(piece, is_special=(et == think_end_special_id)))
+                                    else:
+                                        evs = cut(parser.feed(piece))
+                                    self._note(n, evs, st, rate)
+                                    last_print = self._progress(last_print, st=st)
+                                    for ev in evs:
+                                        if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                            reasoning_text += ev.text or ""
+                                        if ev.kind in ("content", "tool_start", "tool_call"):
+                                            answered = True
+                                        yield "event", ev
+                                    if evs:
+                                        last_out = time.perf_counter()
+                                    elif time.perf_counter() - last_out >= KEEPALIVE_S:
+                                        last_out = time.perf_counter()
+                                        yield "ping", None
+                                    if stops is not None and stops.hit is not None:
+                                        finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                        break_gen = True
+                                        break
+                                    if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
+                                        thought += 1
+                                        # at a clean point: no tag held back, no character split across tokens
+                                        if parser.clean and not detok.pending():
+                                            if landing is None:
+                                                if thought >= budget:
+                                                    wrap = True
+                                                    break_gen = True
+                                                    break
+                                            else:
+                                                # soft landing: at the end of a sentence, or once the grace is spent
+                                                ended = landing_sentence_end(ltail)
+                                                if thought >= budget and (ended or thought >= budget + landing[1]):
+                                                    wrap = True
+                                                    break_gen = True
+                                                    break
+                                                if not noted and thought >= landing[0] and ended:
+                                                    note = True
+                                                    break_gen = True
+                                                    break
+                                    if (not raw and self.reasoning_loop_recovery and not recovery_count
+                                            and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
+                                            and n >= next_loop_check and parser.clean and not parser.pending
+                                            and not detok.pending()):
+                                        next_loop_check = n + LOOP_CHECK_EVERY
+                                        repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                        if repeat_coverage >= LOOP_COVERAGE:
+                                            if self.reasoning_loop_recovery == "stop":
+                                                looped = True        # #728: end the reply here, as for a repeated token
+                                                break_gen = True
+                                                break
+                                            if not emb:              # "recover": not for a request with pictures
+                                                recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                                if recover_prompt is not None:
+                                                    break_gen = True
+                                                    break
+                                            if parser.clean:
+                                                # #8669, #2906: no xhigh sentence to swap (a low, medium or high request,
+                                                # or one with pictures): close the thinking the way the budget does and let
+                                                # the model answer, instead of thinking on in the loop to
+                                                # reasoning_budget_tokens or the end of the context.
+                                                recovery_count += 1
+                                                loop_wrap = True
+                                                wrap = True
+                                                break_gen = True
+                                                break
+                                    if force:
+                                        # Muse's parser may rescue a bogus partial call from its reasoning channel; only a
+                                        # complete tool_call means the model really wrote its own call and the force is done.
+                                        if any((ev.kind == "tool_call" and getattr(getattr(ev, "call", None), "name", None) in declared)
+                                               or (ev.kind == "tool_start" and not self.muse) for ev in evs):
+                                            force = None
+                                        elif ((getattr(parser, "force_open", parser.clean) if self.muse else parser.clean)
+                                              and (parser.state == "content" or self.muse)
+                                              and not detok.pending()
+                                              and (self.muse or not getattr(parser, "reasoning_now", False))):  # NemoChonk: its thinking is a dialect channel, not parser state: the forced call waits for its [/THINK]
+                                            opens = True
+                                            break_gen = True
+                                            break
+                                if break_gen:
+                                    break
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -8744,6 +8808,28 @@ class Service:
                                 # Pass ended without a confirmed finish (cancel / GeneratorExit / async BSTOP drain):
                                 # track mint_tok so the outer finally revokes it if the engine minted it before BSTOP.
                                 pending_hold = (bound_eng, bound_gen, mint_tok)
+                        if bos_guard is not None and not bos_looped and not cancel.is_set():
+                            for bt in bos_guard.flush():
+                                n += 1
+                                raw_ids.append(bt)
+                                seg.append(bt)
+                                thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
+                                bpiece = detok.push(bt)
+                                tail = (tail + bpiece)[-2:]
+                                ltail = (ltail + bpiece)[-16:]
+                                if inkling_special_ids is not None:
+                                    bevs = cut(parser.feed_token(bpiece, is_special=(bt in inkling_special_ids)))
+                                elif think_end_special_id is not None:
+                                    bevs = cut(parser.feed_token(bpiece, is_special=(bt == think_end_special_id)))
+                                else:
+                                    bevs = cut(parser.feed(bpiece))
+                                self._note(n, bevs, st, rate)
+                                for bev in bevs:
+                                    if self.reasoning_loop_recovery and bev.kind == "reasoning":
+                                        reasoning_text += bev.text or ""
+                                    if bev.kind in ("content", "tool_start", "tool_call"):
+                                        answered = True
+                                    yield "event", bev
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -8787,7 +8873,7 @@ class Service:
                                   "instruction (reasoning_loop_recovery)", flush=True)
                             continue
                         if (not raw and self.inkling and finish == "stop" and not close_retried and not answered and not wrap and not opens
-                                and not repeated and not looped and (stops is None or stops.hit is None) and not cancel.is_set()
+                                and not repeated and not looped and not bos_looped and (stops is None or stops.hit is None) and not cancel.is_set()
                                 and max_new - n > 8):
                             # #6612 / #6620: the reply ended (its stop token) with no text and no call: the model wrote its hidden thinking and
                             # stopped, or stopped at once.  Never hand the client an empty reply: close the thinking if it is open, open the
@@ -8810,7 +8896,7 @@ class Service:
                                 finish = "length"
                                 continue
                         if (was_banned_step and seg and finish != "stop" and not (wrap or opens) and not cancel.is_set()
-                                and not repeated and not looped and (stops is None or stops.hit is None) and n < max_new):
+                                and not repeated and not looped and not bos_looped and (stops is None or stops.hit is None) and n < max_new):
                             # #5839/#9245: the 1-token banned step cleared the EOS position; resume unbiased
                             if parser.state not in ("reasoning", "rcall"):
                                 budget = st["thinking_budget"] = None
@@ -8819,7 +8905,7 @@ class Service:
                             continue
                         if (not raw and ban_ids and thinking and finish == "stop" and not was_banned_step
                                 and think_eos_retries < 16 and not answered and not wrap and not opens
-                                and not repeated and not looped and parser.state == "reasoning"
+                                and not repeated and not looped and not bos_looped and parser.state == "reasoning"
                                 and not getattr(parser, "pending", None)
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set() and n < max_new):
@@ -8865,14 +8951,14 @@ class Service:
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
-                                and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
+                                and not looped and not bos_looped and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
                             prompt = prompt + seg
                             continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
-                                and not cancel.is_set() and not repeated and not looped
+                                and not cancel.is_set() and not repeated and not looped and not bos_looped
                                 and parser.state != "reasoning" and not getattr(parser, "reasoning_now", False)
                                 and (stops is None or (stops.hit is None and not stops.held))):
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
@@ -9024,6 +9110,9 @@ class Service:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
                               "strata-<model>.json; remove it to turn this off)", flush=True)
+                    elif bos_looped:
+                        print(f"[strata] BOS token ({bos_guard.bos_id}) {bos_guard.bos_reps} times in a row: "
+                              "ended as \"stop\"", flush=True)
                     elif repeated:
                         print(f"[strata] the reply repeated one token ({self.tok.decode([run_tok])!r}) "
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
@@ -9136,7 +9225,7 @@ class Service:
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
                                   f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
-                            if not raw and finish == "length" and (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False)) and not (looped or repeated):  # #530
+                            if not raw and finish == "length" and (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False)) and not (looped or repeated or bos_looped):  # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -9185,6 +9274,9 @@ class Service:
             answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
             yield "event", ev
         hold.armed = False
+        if bos_looped and not answered and not cancel.is_set():
+            yield "event", Event("content", BOS_LOOP_STOP_NOTE)
+            answered = True
         if (not raw and self.inkling and not answered and finish in ("stop", "length") and max_new and max_new > INKLING_ROOM_MIN_CAP
                 and not cancel.is_set()):
             # Never a silent empty reply: nothing visible could be produced (the thinking took the whole token limit, or the model stopped with

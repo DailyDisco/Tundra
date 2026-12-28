@@ -96,6 +96,61 @@ VISION_START = "<|vision_start|>"
 REPEAT_STOP_TOKENS = 256
 
 
+# Consecutive BOS tokens indicate a broken generation state. Hold BOS tokens from token 1
+# and abort cleanly as "stop" once BOS_LOOP_STOP_TOKENS arrive in a row.
+BOS_LOOP_ID = 0
+BOS_LOOP_STOP_TOKENS = 8
+BOS_LOOP_STOP_NOTE = "(The answer was stopped: the model kept repeating itself.)"
+
+
+class BosLoopGuard:
+    """Detects consecutive BOS token runs, holding them back from token 1.
+
+    While a BOS run is shorter than `bos_reps`, tokens are held rather than emitted.
+    If a non-BOS token arrives first, the held BOS tokens are released ahead of it.
+    Once `bos_reps` consecutive BOS tokens arrive, `push()` reports tripped=True and
+    drops the held run so callers abort cleanly without leaking BOS tokens.
+    """
+
+    def __init__(self, bos_id: int | None = BOS_LOOP_ID, bos_reps: int = BOS_LOOP_STOP_TOKENS):
+        self.bos_id = bos_id
+        self.bos_reps = bos_reps
+        self.bos_run = 0
+        self._held: list[int] = []
+
+    @property
+    def hold(self) -> int:
+        """Number of consecutive BOS tokens currently held back (from token 1)."""
+        return self.bos_run
+
+    def push(self, token_id: int) -> tuple[bool, list[int]]:
+        if self.bos_id is not None and self.bos_reps > 0 and token_id == self.bos_id:
+            self.bos_run += 1
+            self._held.append(token_id)
+            if self.bos_run >= self.bos_reps:
+                return True, []
+            return False, []
+        if self._held:
+            out = self._held
+            self._held = []
+            self.bos_run = 0
+            out.append(token_id)
+            return False, out
+        return False, [token_id]
+
+    def flush(self) -> list[int]:
+        if not self._held:
+            return []
+        out = self._held
+        self._held = []
+        self.bos_run = 0
+        return out
+
+    def reset(self) -> None:
+        self.bos_run = 0
+        self._held.clear()
+
+
 ANSWER_ROOM_MIN_CAP = 1024    # 0.1.45: from this max_tokens on, thinking without a budget is closed early enough to leave room to answer
 
 
