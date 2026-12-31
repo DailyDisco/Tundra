@@ -3544,11 +3544,11 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        const int ntot = cnt[tiled86::kQ4K] + cnt[tiled86::kQ6K] + cnt[tiled86::kQ3K] + cnt[tiled86::kQ2K] + cnt[tiled86::kIQ4XS];
+        const int ntot = cnt[tiled86::kQ4K] + cnt[tiled86::kQ5K] + cnt[tiled86::kQ6K] + cnt[tiled86::kQ3K] + cnt[tiled86::kQ2K] + cnt[tiled86::kIQ4XS];
         if (ntot > 0) {
             std::fprintf(stderr,
-                         "[glimmer] sm86_tiled: %d Q4_K + %d Q6_K + %d Q3_K + %d Q2_K + %d IQ4_XS (%.2f GiB, +0.0 MiB) in %.0f ms\n",
-                         cnt[tiled86::kQ4K], cnt[tiled86::kQ6K], cnt[tiled86::kQ3K], cnt[tiled86::kQ2K], cnt[tiled86::kIQ4XS],
+                         "[glimmer] sm86_tiled: %d Q4_K + %d Q5_K + %d Q6_K + %d Q3_K + %d Q2_K + %d IQ4_XS (%.2f GiB, +0.0 MiB) in %.0f ms\n",
+                         cnt[tiled86::kQ4K], cnt[tiled86::kQ5K], cnt[tiled86::kQ6K], cnt[tiled86::kQ3K], cnt[tiled86::kQ2K], cnt[tiled86::kIQ4XS],
                          static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
                          (now_sec() - t0) * 1000.0);
         }
@@ -4720,6 +4720,57 @@ struct GlimmerEngine::Impl {
             return;
         }
         if (!has_lora_ffn_any && T >= 1 && T <= 3 &&
+            lw.wffn_gate.sm86_tiled_kind == tiled86::kQ5K &&
+            lw.wffn_up.sm86_tiled_kind == tiled86::kQ5K &&
+            lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
+            (ff_dim & 31) == 0) {
+            const bool can_quant_dn = !is_float_qtype(lw.wffn_down.qtype) && ((ff_dim & 31) == 0);
+            const bool direct_q8_dn = can_quant_dn && w.ffn_q8_1 != nullptr &&
+                                      lw.wffn_down.nvfp4_scale == 1.0f;
+            prof_op_cat = 3;
+            const bool time_gu = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+            if (time_gu) cudaEventRecord(ev_op0.get(), w.stream);
+            if (!w.q8_1_valid) {
+                glimmer_quantize_q8_1(w.x_norm, w.q8_1, H, T, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            if (!tiled86::launch_q5k_tiled_ffn_gu_gemv(
+                    lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1,
+                    w.ffn_act, w.ffn_q8_1, H, ff_dim, T, direct_q8_dn, w.stream)) {
+                throw std::runtime_error("tiled86::launch_q5k_tiled_ffn_gu_gemv failed on layer " + std::to_string(l));
+            }
+            if (time_gu) {
+                cudaEventRecord(ev_op1.get(), w.stream);
+                cudaEventSynchronize(ev_op1.get());
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+                const double btot = static_cast<double>(lw.wffn_gate.bytes + lw.wffn_up.bytes);
+                op_stats[3].ms += ms; op_stats[3].calls += 2; op_stats[3].bytes += btot;
+                qtype_stats[13].ms += ms; qtype_stats[13].calls += 2; qtype_stats[13].bytes += btot;
+            }
+            prof_op_cat = 4;
+            if (direct_q8_dn) {
+                if (tiled86::is_inplace_tiled(lw.wffn_down.sm86_tiled_kind)) {
+                    if (!tiled86::launch_tiled_gemv(
+                            lw.wffn_down.sm86_tiled_kind, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream)) {
+                        throw std::runtime_error("tiled86::launch_tiled_gemv down failed on layer " + std::to_string(l));
+                    }
+                } else if (!glimmer_gemv_q8_1(lw.wffn_down.qtype, lw.wffn_down.d_ptr,
+                                              w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream)) {
+                    throw std::runtime_error("glimmer_gemv_q8_1 down failed on layer " + std::to_string(l));
+                }
+            } else {
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+                project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_quant_dn, is_batched_decode);
+            }
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+            prof_op_cat = -1;
+            return;
+        }
+        if (!has_lora_ffn_any && T >= 1 && T <= 3 &&
             lw.wffn_gate.sm86_tiled_kind == tiled86::kQ4K &&
             lw.wffn_up.sm86_tiled_kind == tiled86::kQ4K &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
@@ -4896,13 +4947,14 @@ struct GlimmerEngine::Impl {
                                  ((ff_dim & 31) == 0) &&
                                  will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
         bool ffn_fused_done = false;
-        // Zero-copy fused sm_86 R4Tiled OR In-Place Tiled (Q4K/Q3K/Q2K/IQ4XS) Gate+Up -> SwiGLU -> Q8_1 -> Down (T=4..64).
+        // Zero-copy fused sm_86 R4Tiled OR In-Place Tiled (Q4K/Q5K/Q3K/Q2K/IQ4XS) Gate+Up -> SwiGLU -> Q8_1 -> Down (T=4..64).
         const bool can_r4_tiled_gu = (!has_lora_ffn_any &&
                                       r4_tiled_ptr(lw.wffn_gate) != nullptr &&
                                       r4_tiled_ptr(lw.wffn_up) != nullptr);
         const bool can_inp_tiled_gu = (!has_lora_ffn_any &&
                                        lw.wffn_gate.sm86_tiled_kind == lw.wffn_up.sm86_tiled_kind &&
                                        (lw.wffn_gate.sm86_tiled_kind == tiled86::kQ4K ||
+                                        lw.wffn_gate.sm86_tiled_kind == tiled86::kQ5K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kQ3K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kQ2K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kIQ4XS));
@@ -6362,7 +6414,8 @@ struct GlimmerEngine::Impl {
             } else if (!lora_qkvg_any && kv_stacked && allow_tc16(w) && T >= 4 && T <= 64 &&
                        ((r4_tiled_ptr(lw.wq) != nullptr && r4_tiled_ptr(lw.wgate) != nullptr) ||
                         (lw.wq.sm86_tiled_kind == lw.wgate.sm86_tiled_kind &&
-                         (lw.wq.sm86_tiled_kind == tiled86::kQ4K || lw.wq.sm86_tiled_kind == tiled86::kQ3K ||
+                         (lw.wq.sm86_tiled_kind == tiled86::kQ4K || lw.wq.sm86_tiled_kind == tiled86::kQ5K ||
+                          lw.wq.sm86_tiled_kind == tiled86::kQ3K ||
                           lw.wq.sm86_tiled_kind == tiled86::kQ2K || lw.wq.sm86_tiled_kind == tiled86::kIQ4XS)))) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
@@ -7356,6 +7409,10 @@ struct GlimmerEngine::Impl {
                     d_ok = tiled86::launch_q6k_tiled_tc(
                         dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, w.kv_part_o, w.kv_part_o_floats,
                         I, H, M, w.stream);
+                } else if (dl.wffn_down.sm86_tiled_kind == tiled86::kQ5K) {
+                    d_ok = tiled86::launch_tiled_tc(
+                        tiled86::kQ5K, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                        w.kv_part_o, w.kv_part_o_floats, I, H, M, w.stream);
                 } else {
                     d_ok = amp86::launch_amp86_tc(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream, tc16_bm_mode) ||
                            glimmer_tc16_dispatch(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, tc16_bm_mode, w.stream) ||
@@ -7879,6 +7936,21 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
                     project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
                 }
+            } else if (!lora_qkvg_any && kv_stacked && allow_tc16(w) && B >= 4 && B <= 64 &&
+                lw.wq.sm86_tiled_kind == tiled86::kQ5K && lw.wgate.sm86_tiled_kind == tiled86::kQ5K) {
+                if (!reuse_in_q8) {
+                    glimmer_quantize_q8_1(w.x_norm, w.q8_1, lw.wq.n_in, B, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                }
+                if (!tiled86::launch_tiled_pair_tc(
+                        tiled86::kQ5K, lw.wq.d_ptr, w.q, lw.wq.n_out,
+                        lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
+                        w.q8_1, lw.wq.n_in, B, w.stream)) {
+                    project(w, lw.wq, w.x_norm, w.q, B, true, is_batched_decode);
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+                }
+                project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
             } else if (kv_stacked) {
                 project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
                 project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
